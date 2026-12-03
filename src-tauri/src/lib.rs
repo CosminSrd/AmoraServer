@@ -1,20 +1,28 @@
+pub mod admin;
 pub mod downloads;
 pub mod models;
 pub mod playit;
 pub mod server;
+pub mod updater;
 
+use admin::{
+    apply_tps_optimization_pack, get_server_icon, modify_access_list, prune_old_backups,
+    read_access_lists, restore_server_backup, save_server_icon,
+};
 use downloads::{install_modrinth_addon, search_modrinth_addons};
 use models::{
-    BackupEntry, ModrinthAddon, PlayitStatus, ServerEngine, ServerProfile, ServerProperties,
-    ServerRuntimeStatus, SystemHostInfo,
+    BackupEntry, ModrinthAddon, OptimizeResult, PlayerAccessLists, PlayitStatus, ServerEngine,
+    ServerProfile, ServerProperties, ServerRuntimeStatus, ServerUpdateInfo, SystemHostInfo,
 };
 use server::{
     collect_host_info, create_server_backup, list_server_backups, open_folder,
     read_server_properties, send_console_command, start_minecraft_server, validate_safe_id,
     write_server_properties, PersistedServersState, ServerAppState,
 };
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+use updater::{apply_self_update, check_github_update};
 
 #[tauri::command]
 fn get_servers_state(state: State<'_, ServerAppState>) -> Result<PersistedServersState, String> {
@@ -97,10 +105,11 @@ async fn start_server(
     let data_dir = state.data_dir.clone();
     let rt = Arc::clone(&state.runtime);
     let stdin = Arc::clone(&state.stdin_pipe);
+    let stop_flag = Arc::clone(&state.stopping_intentionally);
     let app_srv = app.clone();
 
     tokio::spawn(async move {
-        start_minecraft_server(app_srv, http, data_dir, profile, rt, stdin).await;
+        start_minecraft_server(app_srv, http, data_dir, profile, rt, stdin, stop_flag).await;
     });
 
     if auto_playit {
@@ -112,6 +121,7 @@ async fn start_server(
 
 #[tauri::command]
 async fn stop_server(state: State<'_, ServerAppState>) -> Result<(), String> {
+    state.stopping_intentionally.store(true, Ordering::SeqCst);
     if let Ok(mut st) = state.runtime.lock() {
         if st.running {
             st.phase = "stopping".to_string();
@@ -219,10 +229,129 @@ async fn backup_server_world(
     server_id: String,
     state: State<'_, ServerAppState>,
 ) -> Result<BackupEntry, String> {
+    let max_keep = {
+        let guard = state.inner.lock().map_err(|_| "Error leyendo estado".to_string())?;
+        guard
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .map(|s| s.max_backups)
+            .unwrap_or(5)
+    };
     let dir = state.server_dir(&server_id)?;
-    tokio::task::spawn_blocking(move || create_server_backup(&dir))
+    tokio::task::spawn_blocking(move || {
+        let entry = create_server_backup(&dir)?;
+        prune_old_backups(&dir, max_keep);
+        Ok(entry)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn restore_backup(
+    server_id: String,
+    file_name: String,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let running = state.runtime.lock().map(|r| r.running).unwrap_or(false);
+    if running {
+        return Err("Apaga el servidor antes de restaurar un backup.".into());
+    }
+    let dir = state.server_dir(&server_id)?;
+    tokio::task::spawn_blocking(move || restore_server_backup(&dir, &file_name))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn get_access_lists(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<PlayerAccessLists, String> {
+    let dir = state.server_dir(&server_id)?;
+    Ok(read_access_lists(&dir))
+}
+
+#[tauri::command]
+fn update_access_list(
+    server_id: String,
+    list_kind: String,
+    action: String,
+    username: String,
+    reason: Option<String>,
+    state: State<'_, ServerAppState>,
+) -> Result<PlayerAccessLists, String> {
+    let dir = state.server_dir(&server_id)?;
+    modify_access_list(&dir, &list_kind, &action, &username, reason.as_deref())
+}
+
+#[tauri::command]
+fn fetch_server_icon(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<Option<String>, String> {
+    let dir = state.server_dir(&server_id)?;
+    Ok(get_server_icon(&dir))
+}
+
+#[tauri::command]
+fn upload_server_icon(
+    server_id: String,
+    png_base64: String,
+    state: State<'_, ServerAppState>,
+) -> Result<String, String> {
+    let dir = state.server_dir(&server_id)?;
+    save_server_icon(&dir, &png_base64)
+}
+
+#[tauri::command]
+async fn optimize_server_tps(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<OptimizeResult, String> {
+    let (mc_version, engine) = {
+        let guard = state.inner.lock().map_err(|_| "Error leyendo estado".to_string())?;
+        let srv = guard
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| "Servidor no encontrado.".to_string())?;
+        (srv.mc_version.clone(), srv.engine.clone())
+    };
+    let dir = state.server_dir(&server_id)?;
+    let res = apply_tps_optimization_pack(&state.http, &dir, &mc_version, &engine).await?;
+
+    {
+        let mut guard = state.inner.lock().map_err(|_| "Error guardando addons".to_string())?;
+        if let Some(srv) = guard.servers.iter_mut().find(|s| s.id == server_id) {
+            for slug in &res.installed {
+                if !srv.installed_addons.contains(slug) {
+                    srv.installed_addons.push(slug.clone());
+                }
+            }
+        }
+    }
+    let _ = state.save();
+    Ok(res)
+}
+
+#[tauri::command]
+async fn check_server_updates(
+    state: State<'_, ServerAppState>,
+) -> Result<ServerUpdateInfo, String> {
+    let client = state.http.clone();
+    check_github_update(&client).await
+}
+
+#[tauri::command]
+async fn install_server_update(
+    update_info: ServerUpdateInfo,
+    app: AppHandle,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let client = state.http.clone();
+    apply_self_update(app, client, update_info).await
 }
 
 #[tauri::command]
@@ -264,6 +393,14 @@ pub fn run() {
             install_addon,
             list_backups,
             backup_server_world,
+            restore_backup,
+            get_access_lists,
+            update_access_list,
+            fetch_server_icon,
+            upload_server_icon,
+            optimize_server_tps,
+            check_server_updates,
+            install_server_update,
             open_server_folder
         ])
         .run(tauri::generate_context!())

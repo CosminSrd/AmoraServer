@@ -1,6 +1,6 @@
 [package]
 name = "amora-server"
-version = "0.1.0"
+version = "0.2.0"
 description = "Ultra-lightweight Minecraft server manager with built-in playit.gg tunneling"
 authors = ["CosminSrd"]
 edition = "2024"
@@ -23,6 +23,8 @@ futures-util = "0.3"
 sysinfo = "0.33"
 dirs = "6"
 sha2 = "0.10"
+base64 = "0.22"
+md-5 = "0.10"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 flate2 = "1.0"
 tar = "0.4"

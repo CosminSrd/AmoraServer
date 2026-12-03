@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {
     PlayitStatus,
+    ServerCrashReport,
     ServerEngine,
     ServerProfile,
     ServerRuntimeStatus,
@@ -13,12 +14,14 @@
     runtime: ServerRuntimeStatus;
     playit: PlayitStatus;
     hostInfo: SystemHostInfo | null;
+    crashReport: ServerCrashReport | null;
     onSelectServer: (id: string) => void;
     onSaveServer: (profile: ServerProfile, setActive: boolean) => void;
     onStartServer: () => void;
     onStopServer: () => void;
     onTogglePlayit: () => void;
     onOpenFolder: () => void;
+    onDismissCrash: () => void;
   }
 
   let {
@@ -27,12 +30,14 @@
     runtime,
     playit,
     hostInfo,
+    crashReport,
     onSelectServer,
     onSaveServer,
     onStartServer,
     onStopServer,
     onTogglePlayit,
     onOpenFolder,
+    onDismissCrash,
   }: Props = $props();
 
   let showCreate = $state(false);
@@ -57,6 +62,10 @@
     setTimeout(() => (copiedIp = false), 1800);
   }
 
+  function toggleAutoRestart() {
+    onSaveServer({ ...activeServer, autoRestart: !activeServer.autoRestart }, true);
+  }
+
   function handleCreate(e: SubmitEvent) {
     e.preventDefault();
     const id = `srv-${Date.now().toString(36)}`;
@@ -70,6 +79,9 @@
         jvmPreset: draftEngine === "fabric" ? "zgc" : "aikar_g1gc",
         port: 25565,
         autoStartPlayit: true,
+        autoRestart: true,
+        autoBackupMinutes: 0,
+        maxBackups: 5,
         installedAddons: [],
       },
       true,
@@ -86,6 +98,15 @@
         <span class="badge badge-amber">{activeServer.engine.toUpperCase()}</span>
         <span class="badge mono">MC {activeServer.mcVersion}</span>
         <span class="badge mono">{(activeServer.ramMb / 1024).toFixed(1)} GB RAM</span>
+        <button
+          type="button"
+          class="badge auto-badge"
+          class:on={activeServer.autoRestart}
+          onclick={toggleAutoRestart}
+          title="Reiniciar automáticamente hasta 3 veces si el servidor crashea"
+        >
+          Auto-Restart: {activeServer.autoRestart ? "ON" : "OFF"}
+        </button>
       </div>
       <h1>{activeServer.name}</h1>
     </div>
@@ -105,6 +126,20 @@
       {/if}
     </div>
   </header>
+
+  {#if crashReport}
+    <article class="crash-card surface-card">
+      <div class="crash-top">
+        <strong>🩺 {crashReport.title}</strong>
+        <button type="button" class="btn-secondary" onclick={onDismissCrash}>Cerrar</button>
+      </div>
+      <p class="m-sub">{crashReport.summary}</p>
+      <p class="crash-fix"><strong>Solución:</strong> {crashReport.suggestion}</p>
+      {#if crashReport.suspectLine}
+        <code class="crash-line mono">{crashReport.suspectLine}</code>
+      {/if}
+    </article>
+  {/if}
 
   <!-- Live Metrics -->
   <div class="metrics-grid">
@@ -211,6 +246,8 @@
             <option value="paper">Paper (Plugins · Máximo rendimiento)</option>
             <option value="purpur">Purpur (Plugins + Extras)</option>
             <option value="fabric">Fabric (Mods ligeros)</option>
+            <option value="neoforge">NeoForge (Modpacks modernos)</option>
+            <option value="forge">Forge (Modpacks clásicos)</option>
             <option value="vanilla">Vanilla Oficial</option>
           </select>
           <select class="select-field mono" bind:value={draftRam}>
@@ -252,6 +289,46 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .auto-badge {
+    cursor: pointer;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .auto-badge.on {
+    background: var(--accent-emerald-soft);
+    color: hsl(152, 68%, 64%);
+    border-color: hsla(152, 68%, 45%, 0.35);
+  }
+
+  .crash-card {
+    padding: 16px 18px;
+    border-left: 3px solid #ef4444;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .crash-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .crash-fix {
+    font-size: 0.84rem;
+    color: var(--text-primary);
+  }
+
+  .crash-line {
+    font-size: 0.76rem;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: var(--bg-canvas);
+    color: #fca5a5;
+    word-break: break-all;
   }
 
   .top-bar {

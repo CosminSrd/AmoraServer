@@ -1,6 +1,6 @@
 {
   "name": "amora-server",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Gestor ultraligero de servidores de Minecraft (Paper, Purpur, Fabric, Vanilla) con túnel playit.gg integrado",
   "type": "module",
   "scripts": {

@@ -1,16 +1,19 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import AddonsView from "$lib/components/AddonsView.svelte";
+  import AdminView from "$lib/components/AdminView.svelte";
   import BackupsView from "$lib/components/BackupsView.svelte";
   import ConsoleView from "$lib/components/ConsoleView.svelte";
   import DashboardView from "$lib/components/DashboardView.svelte";
   import PropertiesView from "$lib/components/PropertiesView.svelte";
   import Sidebar from "$lib/components/Sidebar.svelte";
   import {
+    checkServerUpdates,
     getHostInfo,
     getPlayitStatus,
     getRuntimeStatus,
     getServersState,
+    installServerUpdate,
     openServerFolder,
     selectServerProfile,
     sendServerCommand,
@@ -26,14 +29,25 @@
     NavTab,
     PersistedServersState,
     PlayitStatus,
+    ServerCrashReport,
     ServerProfile,
     ServerRuntimeStatus,
+    ServerUpdateInfo,
     SystemHostInfo,
+    UpdateProgressEvent,
   } from "$lib/types";
 
   let activeTab = $state<NavTab>("dashboard");
   let stateData = $state<PersistedServersState | null>(null);
   let hostInfo = $state<SystemHostInfo | null>(null);
+  let crashReport = $state<ServerCrashReport | null>(null);
+  let updateInfo = $state<ServerUpdateInfo | null>(null);
+  let updateProgress = $state<UpdateProgressEvent>({
+    stage: "",
+    percent: 0,
+    active: false,
+  });
+
   let runtime = $state<ServerRuntimeStatus>({
     running: false,
     activeServerId: null,
@@ -79,7 +93,13 @@
         (logEv) => (logs = [...logs.slice(-400), logEv]),
         (rtEv) => (runtime = rtEv),
         (plEv) => (playit = plEv),
+        (crEv) => (crashReport = crEv),
+        (upEv) => (updateProgress = upEv),
       );
+
+      checkServerUpdates()
+        .then((u) => (updateInfo = u))
+        .catch(() => {});
     })();
     return () => unlisten?.();
   });
@@ -95,6 +115,25 @@
   async function handleTogglePlayit() {
     playit = playit.running ? await stopPlayitTunnel() : await startPlayitTunnel();
   }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo?.updateAvailable) return;
+    updateProgress = { stage: "Iniciando actualización...", percent: 5, active: true };
+    try {
+      await installServerUpdate(updateInfo);
+    } catch (err) {
+      updateProgress = { stage: "", percent: 0, active: false };
+      logs = [
+        ...logs,
+        {
+          timestamp: new Date().toTimeString().split(" ")[0],
+          level: "WARN",
+          source: "Updater",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      ];
+    }
+  }
 </script>
 
 {#if stateData && activeServer}
@@ -104,7 +143,10 @@
       {runtime}
       {playit}
       {hostInfo}
+      {updateInfo}
+      {updateProgress}
       onSelectTab={(t) => (activeTab = t)}
+      onInstallUpdate={handleInstallUpdate}
     />
 
     <main class="main">
@@ -115,13 +157,20 @@
           {runtime}
           {playit}
           {hostInfo}
+          {crashReport}
           onSelectServer={handleSelectServer}
           onSaveServer={handleSaveServer}
-          onStartServer={() => startServer(activeServer.id)}
+          onStartServer={() => {
+            crashReport = null;
+            void startServer(activeServer.id);
+          }}
           onStopServer={() => stopServer()}
           onTogglePlayit={handleTogglePlayit}
           onOpenFolder={() => openServerFolder(activeServer.id)}
+          onDismissCrash={() => (crashReport = null)}
         />
+      {:else if activeTab === "admin"}
+        <AdminView server={activeServer} {runtime} />
       {:else if activeTab === "console"}
         <ConsoleView
           {logs}
@@ -138,6 +187,7 @@
           server={activeServer}
           {runtime}
           onSendCommand={(c) => sendServerCommand(c)}
+          onSaveServer={handleSaveServer}
         />
       {/if}
     </main>

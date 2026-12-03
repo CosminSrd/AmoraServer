@@ -1,18 +1,38 @@
 <script lang="ts">
-  import type { NavTab, PlayitStatus, ServerRuntimeStatus, SystemHostInfo } from "../types";
+  import type {
+    NavTab,
+    PlayitStatus,
+    ServerRuntimeStatus,
+    ServerUpdateInfo,
+    SystemHostInfo,
+    UpdateProgressEvent,
+  } from "../types";
 
   interface Props {
     activeTab: NavTab;
     runtime: ServerRuntimeStatus;
     playit: PlayitStatus;
     hostInfo: SystemHostInfo | null;
+    updateInfo: ServerUpdateInfo | null;
+    updateProgress: UpdateProgressEvent;
     onSelectTab: (tab: NavTab) => void;
+    onInstallUpdate: () => void;
   }
 
-  let { activeTab, runtime, playit, hostInfo, onSelectTab }: Props = $props();
+  let {
+    activeTab,
+    runtime,
+    playit,
+    hostInfo,
+    updateInfo,
+    updateProgress,
+    onSelectTab,
+    onInstallUpdate,
+  }: Props = $props();
 
   const items: Array<{ id: NavTab; label: string }> = [
     { id: "dashboard", label: "Panel" },
+    { id: "admin", label: "Admin" },
     { id: "console", label: "Consola" },
     { id: "addons", label: "Plugins / Mods" },
     { id: "properties", label: "server.properties" },
@@ -25,7 +45,7 @@
     <img src="/assets/amora-server-logo.webp" alt="AmoraServer" class="logo" />
     <div>
       <div class="brand-title">AmoraServer</div>
-      <div class="brand-sub mono">v0.1.0 · Rust</div>
+      <div class="brand-sub mono">v{updateInfo?.currentVersion ?? "0.2.0"}</div>
     </div>
   </div>
 
@@ -46,6 +66,19 @@
   </nav>
 
   <div class="footer">
+    {#if updateInfo?.updateAvailable}
+      <div class="update-box">
+        <div class="up-title">Nueva v{updateInfo.latestVersion}</div>
+        {#if updateProgress.active}
+          <div class="st-meta mono">{updateProgress.stage} ({updateProgress.percent}%)</div>
+        {:else}
+          <button type="button" class="btn-primary up-btn" onclick={onInstallUpdate}>
+            Actualizar ahora
+          </button>
+        {/if}
+      </div>
+    {/if}
+
     <div class="status-box">
       <div class="st-row">
         <span class="dot" class:online={runtime.phase === "online"} class:starting={runtime.running && runtime.phase !== "online"}></span>
@@ -146,6 +179,31 @@
 
   .footer {
     margin-top: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .update-box {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--accent-emerald-soft);
+    border: 1px solid hsla(152, 68%, 45%, 0.35);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .up-title {
+    font-size: 0.8rem;
+    font-weight: 700;
+    color: hsl(152, 70%, 66%);
+  }
+
+  .up-btn {
+    width: 100%;
+    height: 30px;
+    font-size: 0.78rem;
   }
 
   .status-box {

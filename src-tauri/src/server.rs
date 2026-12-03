@@ -1,4 +1,6 @@
-use crate::downloads::{ensure_server_jar, ensure_server_java, required_java_for_mc};
+use crate::downloads::{
+    ensure_server_jar, ensure_server_java, required_java_for_mc, ServerLaunchTarget,
+};
 use crate::models::{
     BackupEntry, ConsoleLogEvent, ServerEngine, ServerProfile, ServerProperties,
     ServerRuntimeStatus, SystemHostInfo,
@@ -10,6 +12,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Pid, ProcessesToUpdate, RefreshKind, System};
 use tauri::{AppHandle, Emitter};
@@ -41,6 +44,9 @@ impl Default for PersistedServersState {
                     jvm_preset: "aikar_g1gc".to_string(),
                     port: 25565,
                     auto_start_playit: true,
+                    auto_restart: true,
+                    auto_backup_minutes: 0,
+                    max_backups: 5,
                     installed_addons: vec![],
                 },
                 ServerProfile {
@@ -52,6 +58,9 @@ impl Default for PersistedServersState {
                     jvm_preset: "zgc".to_string(),
                     port: 25565,
                     auto_start_playit: false,
+                    auto_restart: false,
+                    auto_backup_minutes: 0,
+                    max_backups: 5,
                     installed_addons: vec![],
                 },
             ],
@@ -65,11 +74,14 @@ pub struct ServerAppState {
     pub data_dir: PathBuf,
     pub runtime: Arc<Mutex<ServerRuntimeStatus>>,
     pub stdin_pipe: Arc<AsyncMutex<Option<ChildStdin>>>,
+    pub stopping_intentionally: Arc<AtomicBool>,
     pub playit: PlayitManager,
 }
 
 impl ServerAppState {
     pub fn init() -> Self {
+        crate::updater::cleanup_old_executable();
+
         let base_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("amora-server");
@@ -82,7 +94,7 @@ impl ServerAppState {
             .unwrap_or_default();
 
         let http = reqwest::Client::builder()
-            .user_agent("CosminSrd/AmoraServer/0.1.0 (https://github.com/CosminSrd/AmoraServer)")
+            .user_agent("CosminSrd/AmoraServer/0.2.0 (https://github.com/CosminSrd/AmoraServer)")
             .https_only(true)
             .tcp_nodelay(true)
             .pool_max_idle_per_host(8)
@@ -100,6 +112,7 @@ impl ServerAppState {
             data_dir: base_dir,
             runtime: Arc::new(Mutex::new(ServerRuntimeStatus::default())),
             stdin_pipe: Arc::new(AsyncMutex::new(None)),
+            stopping_intentionally: Arc::new(AtomicBool::new(false)),
             playit,
         }
     }
@@ -245,7 +258,8 @@ pub fn parse_server_event_line(line: &str, rt: &Arc<Mutex<ServerRuntimeStatus>>,
 }
 
 /// Starts the selected Minecraft server asynchronously with live stdout/stderr streaming,
-/// interactive stdin console, and real-time RAM/CPU/uptime monitoring.
+/// interactive stdin console, real-time RAM/CPU/uptime monitoring, scheduled backups,
+/// Spanish crash analysis, and optional auto-restart on unexpected crash.
 pub async fn start_minecraft_server(
     app: AppHandle,
     http: reqwest::Client,
@@ -253,194 +267,308 @@ pub async fn start_minecraft_server(
     profile: ServerProfile,
     rt_arc: Arc<Mutex<ServerRuntimeStatus>>,
     stdin_arc: Arc<AsyncMutex<Option<ChildStdin>>>,
+    stopping_flag: Arc<AtomicBool>,
 ) {
-    {
-        if let Ok(mut st) = rt_arc.lock() {
-            if st.running {
-                return;
-            }
-            *st = ServerRuntimeStatus {
-                running: true,
-                active_server_id: Some(profile.id.clone()),
-                phase: "downloading".to_string(),
-                ..ServerRuntimeStatus::default()
-            };
-        }
-        emit_runtime(&app, &rt_arc);
-    }
+    stopping_flag.store(false, Ordering::SeqCst);
+    let mut crash_restarts: u8 = 0;
 
-    let server_dir = data_dir.join("servers").join(&profile.id);
-    if let Err(e) = tokio::fs::create_dir_all(&server_dir).await {
-        emit_log(&app, "ERROR", "AmoraServer", format!("Error creando carpeta: {}", e));
-        reset_stopped(&app, &rt_arc);
-        return;
-    }
-
-    // 1. Accept EULA automatically & ensure server.properties exists
-    let eula_path = server_dir.join("eula.txt");
-    if !eula_path.exists() {
-        let _ = tokio::fs::write(&eula_path, "eula=true\n").await;
-    }
-    let props_path = server_dir.join("server.properties");
-    if !props_path.exists() {
-        let mut defaults = ServerProperties::default();
-        defaults.server_port = profile.port;
-        let _ = write_server_properties(&server_dir, &defaults);
-    }
-
-    // 2. Ensure exact Java runtime
-    let req_java = required_java_for_mc(&profile.mc_version);
-    emit_log(
-        &app,
-        "INFO",
-        "AmoraServer",
-        format!("Verificando Java {} para Minecraft {} ({:?})...", req_java, profile.mc_version, profile.engine),
-    );
-    let java_bin = match ensure_server_java(&http, &data_dir, req_java).await {
-        Ok(j) => j,
-        Err(e) => {
-            emit_log(&app, "ERROR", "Java", e);
-            reset_stopped(&app, &rt_arc);
-            return;
-        }
-    };
-
-    // 3. Ensure server.jar
-    emit_log(
-        &app,
-        "INFO",
-        "Downloader",
-        format!("Preparando {:?} {} (server.jar)...", profile.engine, profile.mc_version),
-    );
-    let jar_path = match ensure_server_jar(&http, &server_dir, &profile.engine, &profile.mc_version).await {
-        Ok(p) => p,
-        Err(e) => {
-            emit_log(&app, "ERROR", "Downloader", e);
-            reset_stopped(&app, &rt_arc);
-            return;
-        }
-    };
-
-    // 4. Spawn Java server process
-    if let Ok(mut st) = rt_arc.lock() {
-        st.phase = "starting".to_string();
-    }
-    emit_runtime(&app, &rt_arc);
-
-    let mut jvm_args = build_server_jvm_args(profile.ram_mb, &profile.jvm_preset, req_java);
-    jvm_args.push("-jar".to_string());
-    jvm_args.push(jar_path.to_string_lossy().to_string());
-    jvm_args.push("nogui".to_string());
-
-    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
-    let mut std_cmd = std::process::Command::new(&java_bin);
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        std_cmd.creation_flags(0x08000000);
-    }
-
-    let mut cmd = AsyncCommand::from(std_cmd);
-    cmd.args(&jvm_args)
-        .current_dir(&server_dir)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            emit_log(&app, "ERROR", "Java", format!("Error iniciando servidor: {}", e));
-            reset_stopped(&app, &rt_arc);
-            return;
-        }
-    };
-
-    let pid_opt = child.id();
-    let started_at = Utc::now().timestamp();
-    if let Ok(mut st) = rt_arc.lock() {
-        st.pid = pid_opt;
-    }
-    emit_runtime(&app, &rt_arc);
-    emit_log(
-        &app,
-        "SUCCESS",
-        "AmoraServer",
-        format!("Servidor iniciado (PID {:?}) en puerto {}.", pid_opt, profile.port),
-    );
-
-    if let Some(stdin) = child.stdin.take() {
-        let mut guard = stdin_arc.lock().await;
-        *guard = Some(stdin);
-    }
-
-    if let Some(stdout) = child.stdout.take() {
-        let app_o = app.clone();
-        let rt_o = Arc::clone(&rt_arc);
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                parse_server_event_line(&line, &rt_o, &app_o);
-                emit_log(&app_o, "INFO", "Server", line);
-            }
-        });
-    }
-
-    if let Some(stderr) = child.stderr.take() {
-        let app_e = app.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                emit_log(&app_e, "WARN", "ServerErr", line);
-            }
-        });
-    }
-
-    // Background telemetry sampler (every 2s, refreshing ONLY the server PID!)
-    let monitor_handle = pid_opt.map(|server_pid_u32| {
-        let rt_m = Arc::clone(&rt_arc);
-        let app_m = app.clone();
-        tokio::spawn(async move {
-            let mut sys = System::new_with_specifics(RefreshKind::nothing());
-            let target_pid = Pid::from_u32(server_pid_u32);
-            loop {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let still_running = rt_m.lock().map(|s| s.running).unwrap_or(false);
-                if !still_running {
-                    break;
+    loop {
+        {
+            if let Ok(mut st) = rt_arc.lock() {
+                if st.running && crash_restarts == 0 {
+                    return;
                 }
-                sys.refresh_processes(ProcessesToUpdate::Some(&[target_pid]), true);
-                if let Some(proc_info) = sys.process(target_pid) {
-                    if let Ok(mut st) = rt_m.lock() {
-                        st.ram_used_mb = proc_info.memory() / (1024 * 1024);
-                        st.cpu_percent = (proc_info.cpu_usage() * 10.0).round() / 10.0;
-                        st.uptime_secs = (Utc::now().timestamp() - started_at).max(0) as u64;
-                    }
-                    emit_runtime(&app_m, &rt_m);
-                }
+                *st = ServerRuntimeStatus {
+                    running: true,
+                    active_server_id: Some(profile.id.clone()),
+                    phase: "downloading".to_string(),
+                    ..ServerRuntimeStatus::default()
+                };
             }
-        })
-    });
+            emit_runtime(&app, &rt_arc);
+        }
 
-    let exit_res = child.wait().await;
-    if let Some(h) = monitor_handle {
-        h.abort();
-    }
+        let server_dir = data_dir.join("servers").join(&profile.id);
+        if let Err(e) = tokio::fs::create_dir_all(&server_dir).await {
+            emit_log(&app, "ERROR", "AmoraServer", format!("Error creando carpeta: {}", e));
+            reset_stopped(&app, &rt_arc);
+            return;
+        }
 
-    {
-        let mut guard = stdin_arc.lock().await;
-        *guard = None;
-    }
+        // 1. Accept EULA automatically & ensure server.properties exists
+        let eula_path = server_dir.join("eula.txt");
+        if !eula_path.exists() {
+            let _ = tokio::fs::write(&eula_path, "eula=true\n").await;
+        }
+        let props_path = server_dir.join("server.properties");
+        if !props_path.exists() {
+            let mut defaults = ServerProperties::default();
+            defaults.server_port = profile.port;
+            let _ = write_server_properties(&server_dir, &defaults);
+        }
 
-    reset_stopped(&app, &rt_arc);
-    match exit_res {
-        Ok(status) => emit_log(
+        // 2. Ensure exact Java runtime
+        let req_java = required_java_for_mc(&profile.mc_version);
+        emit_log(
             &app,
             "INFO",
             "AmoraServer",
-            format!("Servidor detenido correctamente ({}).", status),
-        ),
-        Err(e) => emit_log(&app, "WARN", "AmoraServer", format!("Error al cerrar servidor: {}", e)),
+            format!(
+                "Verificando Java {} para Minecraft {} ({:?})...",
+                req_java, profile.mc_version, profile.engine
+            ),
+        );
+        let java_bin = match ensure_server_java(&http, &data_dir, req_java).await {
+            Ok(j) => j,
+            Err(e) => {
+                emit_log(&app, "ERROR", "Java", e);
+                reset_stopped(&app, &rt_arc);
+                return;
+            }
+        };
+
+        // 3. Ensure server.jar or NeoForge/Forge @args_file
+        emit_log(
+            &app,
+            "INFO",
+            "Downloader",
+            format!("Preparando {:?} {}...", profile.engine, profile.mc_version),
+        );
+        let launch_target =
+            match ensure_server_jar(&http, &server_dir, &profile.engine, &profile.mc_version, &java_bin).await {
+                Ok(t) => t,
+                Err(e) => {
+                    emit_log(&app, "ERROR", "Downloader", e);
+                    reset_stopped(&app, &rt_arc);
+                    return;
+                }
+            };
+
+        // 4. Spawn Java server process
+        if let Ok(mut st) = rt_arc.lock() {
+            st.phase = "starting".to_string();
+        }
+        emit_runtime(&app, &rt_arc);
+
+        let mut jvm_args = build_server_jvm_args(profile.ram_mb, &profile.jvm_preset, req_java);
+        match launch_target {
+            ServerLaunchTarget::Jar(jar_path) => {
+                jvm_args.push("-jar".to_string());
+                jvm_args.push(jar_path.to_string_lossy().to_string());
+                jvm_args.push("nogui".to_string());
+            }
+            ServerLaunchTarget::ArgsFile(args_path) => {
+                jvm_args.push(format!("@{}", args_path.to_string_lossy()));
+                jvm_args.push("nogui".to_string());
+            }
+        }
+
+        #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+        let mut std_cmd = std::process::Command::new(&java_bin);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            std_cmd.creation_flags(0x08000000);
+        }
+
+        let mut cmd = AsyncCommand::from(std_cmd);
+        cmd.args(&jvm_args)
+            .current_dir(&server_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                emit_log(&app, "ERROR", "Java", format!("Error iniciando servidor: {}", e));
+                reset_stopped(&app, &rt_arc);
+                return;
+            }
+        };
+
+        let pid_opt = child.id();
+        let started_at = Utc::now().timestamp();
+        if let Ok(mut st) = rt_arc.lock() {
+            st.pid = pid_opt;
+        }
+        emit_runtime(&app, &rt_arc);
+        emit_log(
+            &app,
+            "SUCCESS",
+            "AmoraServer",
+            format!("Servidor iniciado (PID {:?}) en puerto {}.", pid_opt, profile.port),
+        );
+
+        if let Some(stdin) = child.stdin.take() {
+            let mut guard = stdin_arc.lock().await;
+            *guard = Some(stdin);
+        }
+
+        let captured_logs = Arc::new(Mutex::new(Vec::<String>::with_capacity(200)));
+
+        if let Some(stdout) = child.stdout.take() {
+            let app_o = app.clone();
+            let rt_o = Arc::clone(&rt_arc);
+            let buf_o = Arc::clone(&captured_logs);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut b) = buf_o.lock() {
+                        if b.len() >= 250 {
+                            b.remove(0);
+                        }
+                        b.push(line.clone());
+                    }
+                    parse_server_event_line(&line, &rt_o, &app_o);
+                    emit_log(&app_o, "INFO", "Server", line);
+                }
+            });
+        }
+
+        if let Some(stderr) = child.stderr.take() {
+            let app_e = app.clone();
+            let buf_e = Arc::clone(&captured_logs);
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Ok(mut b) = buf_e.lock() {
+                        if b.len() >= 250 {
+                            b.remove(0);
+                        }
+                        b.push(line.clone());
+                    }
+                    emit_log(&app_e, "WARN", "ServerErr", line);
+                }
+            });
+        }
+
+        // Background telemetry sampler (every 2s, refreshing ONLY the server PID!)
+        let monitor_handle = pid_opt.map(|server_pid_u32| {
+            let rt_m = Arc::clone(&rt_arc);
+            let app_m = app.clone();
+            tokio::spawn(async move {
+                let mut sys = System::new_with_specifics(RefreshKind::nothing());
+                let target_pid = Pid::from_u32(server_pid_u32);
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let still_running = rt_m.lock().map(|s| s.running).unwrap_or(false);
+                    if !still_running {
+                        break;
+                    }
+                    sys.refresh_processes(ProcessesToUpdate::Some(&[target_pid]), true);
+                    if let Some(proc_info) = sys.process(target_pid) {
+                        if let Ok(mut st) = rt_m.lock() {
+                            st.ram_used_mb = proc_info.memory() / (1024 * 1024);
+                            st.cpu_percent = (proc_info.cpu_usage() * 10.0).round() / 10.0;
+                            st.uptime_secs = (Utc::now().timestamp() - started_at).max(0) as u64;
+                        }
+                        emit_runtime(&app_m, &rt_m);
+                    }
+                }
+            })
+        });
+
+        // Optional scheduled auto-backup task
+        let backup_handle = if profile.auto_backup_minutes > 0 {
+            let mins = profile.auto_backup_minutes.max(15) as u64;
+            let max_keep = profile.max_backups.max(1);
+            let dir_b = server_dir.clone();
+            let stdin_b = Arc::clone(&stdin_arc);
+            let app_b = app.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(mins * 60)).await;
+                    let _ = send_console_command(&stdin_b, "save-all").await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let d = dir_b.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        let res = create_server_backup(&d)?;
+                        crate::admin::prune_old_backups(&d, max_keep);
+                        Ok::<BackupEntry, String>(res)
+                    })
+                    .await
+                    {
+                        Ok(Ok(entry)) => emit_log(
+                            &app_b,
+                            "SUCCESS",
+                            "AutoBackup",
+                            format!(
+                                "Backup automático creado: {} ({} MB)",
+                                entry.file_name, entry.size_mb
+                            ),
+                        ),
+                        Ok(Err(e)) => emit_log(&app_b, "WARN", "AutoBackup", e),
+                        Err(_) => {}
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let exit_res = child.wait().await;
+        if let Some(h) = monitor_handle {
+            h.abort();
+        }
+        if let Some(h) = backup_handle {
+            h.abort();
+        }
+
+        {
+            let mut guard = stdin_arc.lock().await;
+            *guard = None;
+        }
+
+        let intentional = stopping_flag.load(Ordering::SeqCst);
+        let exit_code = exit_res
+            .as_ref()
+            .ok()
+            .and_then(|s| s.code())
+            .unwrap_or(-1);
+
+        let crashed = !intentional && exit_code != 0;
+        if crashed {
+            let snapshot_logs = captured_logs.lock().map(|g| g.clone()).unwrap_or_default();
+            let report = crate::admin::analyze_server_crash(&snapshot_logs, exit_code);
+            let _ = app.emit("amora-server://crash", &report);
+            emit_log(
+                &app,
+                "ERROR",
+                "CrashAnalyzer",
+                format!("{} — {}", report.title, report.suggestion),
+            );
+
+            if profile.auto_restart && crash_restarts < 3 {
+                crash_restarts += 1;
+                emit_log(
+                    &app,
+                    "WARN",
+                    "AutoRestart",
+                    format!(
+                        "Auto-Restart ({}/3): reiniciando el servidor en 5 segundos...",
+                        crash_restarts
+                    ),
+                );
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if !stopping_flag.load(Ordering::SeqCst) {
+                    continue;
+                }
+            }
+        } else {
+            match exit_res {
+                Ok(status) => emit_log(
+                    &app,
+                    "INFO",
+                    "AmoraServer",
+                    format!("Servidor detenido correctamente ({}).", status),
+                ),
+                Err(e) => emit_log(&app, "WARN", "AmoraServer", format!("Error al cerrar servidor: {}", e)),
+            }
+        }
+
+        reset_stopped(&app, &rt_arc);
+        break;
     }
 }
 

@@ -6,6 +6,8 @@ pub enum ServerEngine {
     Paper,
     Purpur,
     Fabric,
+    NeoForge,
+    Forge,
     Vanilla,
 }
 
@@ -13,7 +15,7 @@ impl ServerEngine {
     pub fn addon_folder(&self) -> Option<&'static str> {
         match self {
             ServerEngine::Paper | ServerEngine::Purpur => Some("plugins"),
-            ServerEngine::Fabric => Some("mods"),
+            ServerEngine::Fabric | ServerEngine::NeoForge | ServerEngine::Forge => Some("mods"),
             ServerEngine::Vanilla => None,
         }
     }
@@ -23,6 +25,8 @@ impl ServerEngine {
             ServerEngine::Paper => "paper",
             ServerEngine::Purpur => "purpur",
             ServerEngine::Fabric => "fabric",
+            ServerEngine::NeoForge => "neoforge",
+            ServerEngine::Forge => "forge",
             ServerEngine::Vanilla => "paper",
         }
     }
@@ -30,9 +34,16 @@ impl ServerEngine {
     pub fn modrinth_project_type(&self) -> &'static str {
         match self {
             ServerEngine::Paper | ServerEngine::Purpur => "plugin",
-            ServerEngine::Fabric | ServerEngine::Vanilla => "mod",
+            ServerEngine::Fabric
+            | ServerEngine::NeoForge
+            | ServerEngine::Forge
+            | ServerEngine::Vanilla => "mod",
         }
     }
+}
+
+fn default_max_backups() -> usize {
+    5
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +57,12 @@ pub struct ServerProfile {
     pub jvm_preset: String, // "aikar_g1gc" | "zgc" | "low_ram"
     pub port: u16,
     pub auto_start_playit: bool,
+    #[serde(default)]
+    pub auto_restart: bool,
+    #[serde(default)]
+    pub auto_backup_minutes: u32,
+    #[serde(default = "default_max_backups")]
+    pub max_backups: usize,
     #[serde(default)]
     pub installed_addons: Vec<String>,
 }
@@ -170,4 +187,51 @@ pub struct SystemHostInfo {
     pub available_ram_mb: u64,
     pub cpu_cores: usize,
     pub app_ram_mb: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCrashReport {
+    pub title: String,
+    pub summary: String,
+    pub suggestion: String,
+    pub exit_code: i32,
+    pub suspect_line: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessEntry {
+    pub name: String,
+    pub uuid: String,
+    pub extra: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerAccessLists {
+    pub whitelist: Vec<AccessEntry>,
+    pub ops: Vec<AccessEntry>,
+    pub banned: Vec<AccessEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_notes: String,
+    pub release_url: String,
+    pub portable_url: Option<String>,
+    pub portable_sha256: Option<String>,
+    pub setup_url: Option<String>,
+    pub setup_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizeResult {
+    pub installed: Vec<String>,
+    pub notes: Vec<String>,
 }

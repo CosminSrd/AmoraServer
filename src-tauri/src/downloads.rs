@@ -141,16 +141,88 @@ struct MojangServerJar {
     url: String,
 }
 
-/// Ensures `server.jar` exists inside `server_dir`, downloading the official build for Paper, Purpur, Fabric, or Vanilla.
+pub enum ServerLaunchTarget {
+    Jar(PathBuf),
+    ArgsFile(PathBuf),
+}
+
+#[derive(Deserialize)]
+struct NeoForgeVersionsResp {
+    versions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ForgePromotionsResp {
+    promos: std::collections::HashMap<String, String>,
+}
+
+fn find_args_file(root: &Path) -> Option<PathBuf> {
+    let target_name = if cfg!(target_os = "windows") {
+        "win_args.txt"
+    } else {
+        "unix_args.txt"
+    };
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.file_name().and_then(|s| s.to_str()) == Some(target_name) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+async fn run_installer_jar(java_bin: &str, server_dir: &Path, installer_jar: &Path) -> Result<(), String> {
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let mut std_cmd = std::process::Command::new(java_bin);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std_cmd.creation_flags(0x08000000);
+    }
+    let output = tokio::process::Command::from(std_cmd)
+        .arg("-jar")
+        .arg(installer_jar)
+        .arg("--installServer")
+        .current_dir(server_dir)
+        .output()
+        .await
+        .map_err(|e| format!("Error ejecutando instalador: {e}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "El instalador falló ({}): {}",
+            output.status,
+            stderr.lines().last().unwrap_or("revisa la consola")
+        ));
+    }
+    Ok(())
+}
+
+/// Ensures `server.jar` or Forge/NeoForge `@args_file` exists inside `server_dir`.
 pub async fn ensure_server_jar(
     client: &reqwest::Client,
     server_dir: &Path,
     engine: &ServerEngine,
     mc_version: &str,
-) -> Result<PathBuf, String> {
+    java_bin: &str,
+) -> Result<ServerLaunchTarget, String> {
     let jar_path = server_dir.join("server.jar");
-    if jar_path.exists() && std::fs::metadata(&jar_path).is_ok_and(|m| m.len() > 100_000) {
-        return Ok(jar_path);
+    if matches!(
+        engine,
+        ServerEngine::Paper | ServerEngine::Purpur | ServerEngine::Fabric | ServerEngine::Vanilla
+    ) && jar_path.exists()
+        && std::fs::metadata(&jar_path).is_ok_and(|m| m.len() > 100_000)
+    {
+        return Ok(ServerLaunchTarget::Jar(jar_path));
     }
 
     match engine {
@@ -221,6 +293,101 @@ pub async fn ensure_server_jar(
                 mc_version, loader_ver, inst_ver
             );
             download_file(client, &dl_url, &jar_path, None).await?;
+            return Ok(ServerLaunchTarget::Jar(jar_path));
+        }
+        ServerEngine::NeoForge => {
+            let neo_libs = server_dir
+                .join("libraries")
+                .join("net")
+                .join("neoforged")
+                .join("neoforge");
+            if let Some(existing_args) = find_args_file(&neo_libs) {
+                return Ok(ServerLaunchTarget::ArgsFile(existing_args));
+            }
+            let resp: NeoForgeVersionsResp = client
+                .get("https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge")
+                .send()
+                .await
+                .map_err(|e| format!("Error consultando NeoForge: {e}"))?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let parts: Vec<&str> = mc_version.split('.').collect();
+            let prefix = if parts.len() >= 3 && parts[0] == "1" {
+                format!("{}.{}.", parts[1], parts[2])
+            } else if parts.len() == 2 && parts[0] == "1" {
+                format!("{}.0.", parts[1])
+            } else {
+                format!("{mc_version}.")
+            };
+
+            let neo_ver = resp
+                .versions
+                .into_iter()
+                .rev()
+                .find(|v| v.starts_with(&prefix) && !v.contains("beta"))
+                .ok_or_else(|| {
+                    format!("No se encontró NeoForge estable para Minecraft {mc_version}.")
+                })?;
+
+            let installer_url = format!(
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/{neo_ver}/neoforge-{neo_ver}-installer.jar"
+            );
+            let installer_path = server_dir.join(format!("neoforge-{neo_ver}-installer.jar"));
+            download_file(client, &installer_url, &installer_path, None).await?;
+            run_installer_jar(java_bin, server_dir, &installer_path).await?;
+            let _ = std::fs::remove_file(&installer_path);
+
+            let args_file = find_args_file(&neo_libs).ok_or_else(|| {
+                "NeoForge se instaló pero no generó win_args.txt/unix_args.txt.".to_string()
+            })?;
+            return Ok(ServerLaunchTarget::ArgsFile(args_file));
+        }
+        ServerEngine::Forge => {
+            let forge_libs = server_dir
+                .join("libraries")
+                .join("net")
+                .join("minecraftforge")
+                .join("forge");
+            if let Some(existing_args) = find_args_file(&forge_libs) {
+                return Ok(ServerLaunchTarget::ArgsFile(existing_args));
+            }
+            let promos: ForgePromotionsResp = client
+                .get("https://files.minecraftforge.net/net/minecraftforge/promotions_slim.json")
+                .send()
+                .await
+                .map_err(|e| format!("Error consultando Forge: {e}"))?
+                .json()
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let forge_ver = promos
+                .promos
+                .get(&format!("{mc_version}-recommended"))
+                .or_else(|| promos.promos.get(&format!("{mc_version}-latest")))
+                .cloned()
+                .ok_or_else(|| {
+                    format!("Forge no tiene compilación disponible para Minecraft {mc_version}.")
+                })?;
+
+            let full_ver = format!("{mc_version}-{forge_ver}");
+            let installer_url = format!(
+                "https://maven.minecraftforge.net/net/minecraftforge/forge/{full_ver}/forge-{full_ver}-installer.jar"
+            );
+            let installer_path = server_dir.join(format!("forge-{full_ver}-installer.jar"));
+            download_file(client, &installer_url, &installer_path, None).await?;
+            run_installer_jar(java_bin, server_dir, &installer_path).await?;
+            let _ = std::fs::remove_file(&installer_path);
+
+            if let Some(args_file) = find_args_file(&forge_libs) {
+                return Ok(ServerLaunchTarget::ArgsFile(args_file));
+            }
+            let legacy_jar = server_dir.join(format!("forge-{full_ver}.jar"));
+            if legacy_jar.exists() {
+                return Ok(ServerLaunchTarget::Jar(legacy_jar));
+            }
+            return Err("Forge se instaló pero no se encontró el archivo de arranque.".into());
         }
         ServerEngine::Vanilla => {
             let manifest: MojangManifest = client
@@ -252,7 +419,7 @@ pub async fn ensure_server_jar(
         }
     }
 
-    Ok(jar_path)
+    Ok(ServerLaunchTarget::Jar(jar_path))
 }
 
 /// Finds a compatible system Java or auto-downloads a portable Eclipse Temurin JRE for the server.

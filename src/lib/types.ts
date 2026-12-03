@@ -1,6 +1,6 @@
-export type ServerEngine = "paper" | "purpur" | "fabric" | "vanilla";
+export type ServerEngine = "paper" | "purpur" | "fabric" | "neoforge" | "forge" | "vanilla";
 
-export type NavTab = "dashboard" | "console" | "addons" | "properties" | "backups";
+export type NavTab = "dashboard" | "admin" | "console" | "addons" | "properties" | "backups";
 
 export interface ServerProfile {
   id: string;
@@ -11,6 +11,9 @@ export interface ServerProfile {
   jvmPreset: "aikar_g1gc" | "zgc" | "low_ram";
   port: number;
   autoStartPlayit: boolean;
+  autoRestart: boolean;
+  autoBackupMinutes: number;
+  maxBackups: number;
   installedAddons: string[];
 }
 
@@ -80,4 +83,47 @@ export interface SystemHostInfo {
   availableRamMb: number;
   cpuCores: number;
   appRamMb: number;
+}
+
+export interface ServerCrashReport {
+  title: string;
+  summary: string;
+  suggestion: string;
+  exitCode: number;
+  suspectLine: string | null;
+}
+
+export interface AccessEntry {
+  name: string;
+  uuid: string;
+  extra: string | null;
+}
+
+export interface PlayerAccessLists {
+  whitelist: AccessEntry[];
+  ops: AccessEntry[];
+  banned: AccessEntry[];
+}
+
+export interface ServerUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseNotes: string;
+  releaseUrl: string;
+  portableUrl: string | null;
+  portableSha256: string | null;
+  setupUrl: string | null;
+  setupSha256: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: string;
+  percent: number;
+  active: boolean;
+}
+
+export interface OptimizeResult {
+  installed: string[];
+  notes: string[];
 }

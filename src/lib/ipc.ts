@@ -4,13 +4,18 @@ import type {
   BackupEntry,
   ConsoleLogEvent,
   ModrinthAddon,
+  OptimizeResult,
   PersistedServersState,
+  PlayerAccessLists,
   PlayitStatus,
+  ServerCrashReport,
   ServerEngine,
   ServerProfile,
   ServerProperties,
   ServerRuntimeStatus,
+  ServerUpdateInfo,
   SystemHostInfo,
+  UpdateProgressEvent,
 } from "./types";
 
 export const getServersState = () => invoke<PersistedServersState>("get_servers_state");
@@ -47,6 +52,39 @@ export const installAddon = (serverId: string, slug: string) =>
 export const listBackups = (serverId: string) => invoke<BackupEntry[]>("list_backups", { serverId });
 export const backupServerWorld = (serverId: string) =>
   invoke<BackupEntry>("backup_server_world", { serverId });
+export const restoreBackup = (serverId: string, fileName: string) =>
+  invoke<void>("restore_backup", { serverId, fileName });
+
+export const getAccessLists = (serverId: string) =>
+  invoke<PlayerAccessLists>("get_access_lists", { serverId });
+
+export const updateAccessList = (
+  serverId: string,
+  listKind: "whitelist" | "ops" | "banned",
+  action: "add" | "remove",
+  username: string,
+  reason?: string,
+) =>
+  invoke<PlayerAccessLists>("update_access_list", {
+    serverId,
+    listKind,
+    action,
+    username,
+    reason: reason ?? null,
+  });
+
+export const fetchServerIcon = (serverId: string) =>
+  invoke<string | null>("fetch_server_icon", { serverId });
+
+export const uploadServerIcon = (serverId: string, pngBase64: string) =>
+  invoke<string>("upload_server_icon", { serverId, pngBase64 });
+
+export const optimizeServerTps = (serverId: string) =>
+  invoke<OptimizeResult>("optimize_server_tps", { serverId });
+
+export const checkServerUpdates = () => invoke<ServerUpdateInfo>("check_server_updates");
+export const installServerUpdate = (updateInfo: ServerUpdateInfo) =>
+  invoke<void>("install_server_update", { updateInfo });
 
 export const openServerFolder = (serverId: string, subfolder?: string) =>
   invoke<void>("open_server_folder", { serverId, subfolder: subfolder ?? null });
@@ -55,15 +93,23 @@ export async function subscribeServerEvents(
   onLog: (ev: ConsoleLogEvent) => void,
   onStatus: (st: ServerRuntimeStatus) => void,
   onPlayit: (pl: PlayitStatus) => void,
+  onCrash: (cr: ServerCrashReport) => void,
+  onUpdateProgress: (up: UpdateProgressEvent) => void,
 ): Promise<UnlistenFn> {
   const unLog = await listen<ConsoleLogEvent>("amora-server://log", (e) => onLog(e.payload));
   const unSt = await listen<ServerRuntimeStatus>("amora-server://status", (e) =>
     onStatus(e.payload),
   );
   const unPl = await listen<PlayitStatus>("amora-server://playit", (e) => onPlayit(e.payload));
+  const unCr = await listen<ServerCrashReport>("amora-server://crash", (e) => onCrash(e.payload));
+  const unUp = await listen<UpdateProgressEvent>("amora-server://update-progress", (e) =>
+    onUpdateProgress(e.payload),
+  );
   return () => {
     unLog();
     unSt();
     unPl();
+    unCr();
+    unUp();
   };
 }
