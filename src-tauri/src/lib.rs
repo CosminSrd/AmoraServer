@@ -1,0 +1,271 @@
+pub mod downloads;
+pub mod models;
+pub mod playit;
+pub mod server;
+
+use downloads::{install_modrinth_addon, search_modrinth_addons};
+use models::{
+    BackupEntry, ModrinthAddon, PlayitStatus, ServerEngine, ServerProfile, ServerProperties,
+    ServerRuntimeStatus, SystemHostInfo,
+};
+use server::{
+    collect_host_info, create_server_backup, list_server_backups, open_folder,
+    read_server_properties, send_console_command, start_minecraft_server, validate_safe_id,
+    write_server_properties, PersistedServersState, ServerAppState,
+};
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+
+#[tauri::command]
+fn get_servers_state(state: State<'_, ServerAppState>) -> Result<PersistedServersState, String> {
+    let guard = state.inner.lock().map_err(|_| "Error leyendo estado".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn get_host_info() -> SystemHostInfo {
+    collect_host_info()
+}
+
+#[tauri::command]
+fn get_runtime_status(state: State<'_, ServerAppState>) -> ServerRuntimeStatus {
+    state.runtime.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_playit_status(state: State<'_, ServerAppState>) -> PlayitStatus {
+    state.playit.get_status(&state.data_dir)
+}
+
+#[tauri::command]
+fn upsert_server_profile(
+    profile: ServerProfile,
+    set_active: bool,
+    state: State<'_, ServerAppState>,
+) -> Result<PersistedServersState, String> {
+    validate_safe_id(&profile.id)?;
+    let snapshot = {
+        let mut guard = state.inner.lock().map_err(|_| "Error guardando servidor".to_string())?;
+        if let Some(existing) = guard.servers.iter_mut().find(|s| s.id == profile.id) {
+            *existing = profile.clone();
+        } else {
+            guard.servers.insert(0, profile.clone());
+        }
+        if set_active {
+            guard.active_server_id = profile.id;
+        }
+        guard.clone()
+    };
+    state.save()?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+fn select_server_profile(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<PersistedServersState, String> {
+    let snapshot = {
+        let mut guard = state.inner.lock().map_err(|_| "Error cambiando servidor".to_string())?;
+        if guard.servers.iter().any(|s| s.id == server_id) {
+            guard.active_server_id = server_id;
+        }
+        guard.clone()
+    };
+    state.save()?;
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn start_server(
+    server_id: String,
+    app: AppHandle,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let profile = {
+        let guard = state.inner.lock().map_err(|_| "Error leyendo estado".to_string())?;
+        guard
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .cloned()
+            .ok_or_else(|| "Servidor no encontrado.".to_string())?
+    };
+
+    let auto_playit = profile.auto_start_playit;
+    let http = state.http.clone();
+    let data_dir = state.data_dir.clone();
+    let rt = Arc::clone(&state.runtime);
+    let stdin = Arc::clone(&state.stdin_pipe);
+    let app_srv = app.clone();
+
+    tokio::spawn(async move {
+        start_minecraft_server(app_srv, http, data_dir, profile, rt, stdin).await;
+    });
+
+    if auto_playit {
+        let _ = state.playit.start(&state.http, &state.data_dir, app).await;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn stop_server(state: State<'_, ServerAppState>) -> Result<(), String> {
+    if let Ok(mut st) = state.runtime.lock() {
+        if st.running {
+            st.phase = "stopping".to_string();
+        }
+    }
+    send_console_command(&state.stdin_pipe, "stop").await
+}
+
+#[tauri::command]
+async fn send_server_command(
+    command: String,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    send_console_command(&state.stdin_pipe, &command).await
+}
+
+#[tauri::command]
+async fn start_playit_tunnel(
+    app: AppHandle,
+    state: State<'_, ServerAppState>,
+) -> Result<PlayitStatus, String> {
+    state.playit.start(&state.http, &state.data_dir, app).await
+}
+
+#[tauri::command]
+async fn stop_playit_tunnel(
+    app: AppHandle,
+    state: State<'_, ServerAppState>,
+) -> Result<PlayitStatus, String> {
+    Ok(state.playit.stop(&app).await)
+}
+
+#[tauri::command]
+fn get_server_properties(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<ServerProperties, String> {
+    let dir = state.server_dir(&server_id)?;
+    Ok(read_server_properties(&dir))
+}
+
+#[tauri::command]
+fn save_server_properties(
+    server_id: String,
+    properties: ServerProperties,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let dir = state.server_dir(&server_id)?;
+    write_server_properties(&dir, &properties)
+}
+
+#[tauri::command]
+async fn search_addons(
+    query: String,
+    mc_version: String,
+    engine: ServerEngine,
+    state: State<'_, ServerAppState>,
+) -> Result<Vec<ModrinthAddon>, String> {
+    Ok(search_modrinth_addons(&state.http, &query, &mc_version, &engine).await)
+}
+
+#[tauri::command]
+async fn install_addon(
+    server_id: String,
+    slug: String,
+    state: State<'_, ServerAppState>,
+) -> Result<String, String> {
+    let (mc_version, engine) = {
+        let guard = state.inner.lock().map_err(|_| "Error leyendo estado".to_string())?;
+        let srv = guard
+            .servers
+            .iter()
+            .find(|s| s.id == server_id)
+            .ok_or_else(|| "Servidor no encontrado.".to_string())?;
+        (srv.mc_version.clone(), srv.engine.clone())
+    };
+    let dir = state.server_dir(&server_id)?;
+    let filename = install_modrinth_addon(&state.http, &dir, &mc_version, &engine, &slug).await?;
+
+    {
+        let mut guard = state.inner.lock().map_err(|_| "Error guardando addon".to_string())?;
+        if let Some(srv) = guard.servers.iter_mut().find(|s| s.id == server_id) {
+            if !srv.installed_addons.contains(&slug) {
+                srv.installed_addons.push(slug);
+            }
+        }
+    }
+    let _ = state.save();
+    Ok(filename)
+}
+
+#[tauri::command]
+async fn list_backups(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<Vec<BackupEntry>, String> {
+    let dir = state.server_dir(&server_id)?;
+    tokio::task::spawn_blocking(move || list_server_backups(&dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn backup_server_world(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<BackupEntry, String> {
+    let dir = state.server_dir(&server_id)?;
+    tokio::task::spawn_blocking(move || create_server_backup(&dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn open_server_folder(
+    server_id: String,
+    subfolder: Option<String>,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let mut dir = state.server_dir(&server_id)?;
+    if let Some(sub) = subfolder.filter(|s| !s.trim().is_empty()) {
+        validate_safe_id(&sub)?;
+        dir = dir.join(sub);
+    }
+    open_folder(&dir)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = ServerAppState::init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            get_servers_state,
+            get_host_info,
+            get_runtime_status,
+            get_playit_status,
+            upsert_server_profile,
+            select_server_profile,
+            start_server,
+            stop_server,
+            send_server_command,
+            start_playit_tunnel,
+            stop_playit_tunnel,
+            get_server_properties,
+            save_server_properties,
+            search_addons,
+            install_addon,
+            list_backups,
+            backup_server_world,
+            open_server_folder
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running AmoraServer");
+}
