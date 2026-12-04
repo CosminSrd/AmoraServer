@@ -65,6 +65,21 @@ pub struct ServerProfile {
     pub max_backups: usize,
     #[serde(default)]
     pub installed_addons: Vec<String>,
+    #[serde(default)]
+    pub discord_webhook_url: Option<String>,
+    #[serde(default)]
+    pub scheduled_restart_hours: u32,
+    #[serde(default)]
+    pub scheduled_announce_text: Option<String>,
+    #[serde(default)]
+    pub scheduled_announce_minutes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigFileEntry {
+    pub path: String,
+    pub exists: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

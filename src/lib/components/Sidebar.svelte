@@ -45,7 +45,7 @@
     <img src="/assets/amora-server-logo.webp" alt="AmoraServer" class="logo" />
     <div>
       <div class="brand-title">AmoraServer</div>
-      <div class="brand-sub mono">v{updateInfo?.currentVersion ?? "0.2.0"}</div>
+      <div class="brand-sub mono">v{updateInfo?.currentVersion ?? "0.3.0"}</div>
     </div>
   </div>
 

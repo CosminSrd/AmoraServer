@@ -15,6 +15,15 @@ export interface ServerProfile {
   autoBackupMinutes: number;
   maxBackups: number;
   installedAddons: string[];
+  discordWebhookUrl?: string | null;
+  scheduledRestartHours?: number;
+  scheduledAnnounceText?: string | null;
+  scheduledAnnounceMinutes?: number;
+}
+
+export interface ConfigFileEntry {
+  path: string;
+  exists: boolean;
 }
 
 export interface PersistedServersState {

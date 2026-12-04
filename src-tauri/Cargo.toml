@@ -1,6 +1,6 @@
 [package]
 name = "amora-server"
-version = "0.2.0"
+version = "0.3.0"
 description = "Ultra-lightweight Minecraft server manager with built-in playit.gg tunneling"
 authors = ["CosminSrd"]
 edition = "2024"

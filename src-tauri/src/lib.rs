@@ -6,13 +6,15 @@ pub mod server;
 pub mod updater;
 
 use admin::{
-    apply_tps_optimization_pack, get_server_icon, modify_access_list, prune_old_backups,
-    read_access_lists, restore_server_backup, save_server_icon,
+    apply_tps_optimization_pack, get_server_icon, import_server_mrpack, list_config_files,
+    modify_access_list, prune_old_backups, read_access_lists, read_config_file,
+    restore_server_backup, save_config_file, save_server_icon, send_discord_webhook,
 };
 use downloads::{install_modrinth_addon, search_modrinth_addons};
 use models::{
-    BackupEntry, ModrinthAddon, OptimizeResult, PlayerAccessLists, PlayitStatus, ServerEngine,
-    ServerProfile, ServerProperties, ServerRuntimeStatus, ServerUpdateInfo, SystemHostInfo,
+    BackupEntry, ConfigFileEntry, ModrinthAddon, OptimizeResult, PlayerAccessLists, PlayitStatus,
+    ServerEngine, ServerProfile, ServerProperties, ServerRuntimeStatus, ServerUpdateInfo,
+    SystemHostInfo,
 };
 use server::{
     collect_host_info, create_server_backup, list_server_backups, open_folder,
@@ -368,6 +370,72 @@ fn open_server_folder(
     open_folder(&dir)
 }
 
+#[tauri::command]
+async fn test_discord_webhook(
+    webhook_url: String,
+    server_name: String,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let desc = format!("Webhook conectado correctamente al servidor **{}**.", server_name);
+    send_discord_webhook(&state.http, &webhook_url, "✅ Prueba de AmoraServer", &desc, 0x22c55e).await
+}
+
+#[tauri::command]
+fn list_server_configs(
+    server_id: String,
+    state: State<'_, ServerAppState>,
+) -> Result<Vec<ConfigFileEntry>, String> {
+    let dir = state.server_dir(&server_id)?;
+    Ok(list_config_files(&dir))
+}
+
+#[tauri::command]
+fn read_server_config(
+    server_id: String,
+    rel_path: String,
+    state: State<'_, ServerAppState>,
+) -> Result<String, String> {
+    let dir = state.server_dir(&server_id)?;
+    read_config_file(&dir, &rel_path)
+}
+
+#[tauri::command]
+fn save_server_config(
+    server_id: String,
+    rel_path: String,
+    content: String,
+    state: State<'_, ServerAppState>,
+) -> Result<(), String> {
+    let dir = state.server_dir(&server_id)?;
+    save_config_file(&dir, &rel_path, &content)
+}
+
+#[tauri::command]
+async fn import_mrpack_server(
+    server_id: String,
+    mrpack_base64: String,
+    state: State<'_, ServerAppState>,
+) -> Result<(PersistedServersState, String), String> {
+    let running = state.runtime.lock().map(|r| r.running).unwrap_or(false);
+    if running {
+        return Err("Apaga el servidor antes de importar un modpack .mrpack.".into());
+    }
+    let dir = state.server_dir(&server_id)?;
+    let (mc_version, engine, summary) =
+        import_server_mrpack(&state.http, &dir, &mrpack_base64).await?;
+
+    let snapshot = {
+        let mut guard = state.inner.lock().map_err(|_| "Error actualizando perfil".to_string())?;
+        if let Some(srv) = guard.servers.iter_mut().find(|s| s.id == server_id) {
+            srv.mc_version = mc_version;
+            srv.engine = engine;
+        }
+        guard.clone()
+    };
+    let _ = state.save();
+    Ok((snapshot, summary))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = ServerAppState::init();
@@ -401,7 +469,12 @@ pub fn run() {
             optimize_server_tps,
             check_server_updates,
             install_server_update,
-            open_server_folder
+            open_server_folder,
+            test_discord_webhook,
+            list_server_configs,
+            read_server_config,
+            save_server_config,
+            import_mrpack_server
         ])
         .run(tauri::generate_context!())
         .expect("error while running AmoraServer");

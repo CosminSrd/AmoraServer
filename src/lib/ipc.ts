@@ -89,6 +89,21 @@ export const installServerUpdate = (updateInfo: ServerUpdateInfo) =>
 export const openServerFolder = (serverId: string, subfolder?: string) =>
   invoke<void>("open_server_folder", { serverId, subfolder: subfolder ?? null });
 
+export const testDiscordWebhook = (webhookUrl: string, serverName: string) =>
+  invoke<void>("test_discord_webhook", { webhookUrl, serverName });
+
+export const listServerConfigs = (serverId: string) =>
+  invoke<import("./types").ConfigFileEntry[]>("list_server_configs", { serverId });
+
+export const readServerConfig = (serverId: string, relPath: string) =>
+  invoke<string>("read_server_config", { serverId, relPath });
+
+export const saveServerConfig = (serverId: string, relPath: string, content: string) =>
+  invoke<void>("save_server_config", { serverId, relPath, content });
+
+export const importMrpackServer = (serverId: string, mrpackBase64: string) =>
+  invoke<[PersistedServersState, string]>("import_mrpack_server", { serverId, mrpackBase64 });
+
 export async function subscribeServerEvents(
   onLog: (ev: ConsoleLogEvent) => void,
   onStatus: (st: ServerRuntimeStatus) => void,

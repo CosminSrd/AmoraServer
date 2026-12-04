@@ -2,12 +2,19 @@
   import {
     fetchServerIcon,
     getAccessLists,
+    importMrpackServer,
+    listServerConfigs,
     optimizeServerTps,
+    readServerConfig,
+    saveServerConfig,
     sendServerCommand,
+    testDiscordWebhook,
     updateAccessList,
     uploadServerIcon,
   } from "../ipc";
   import type {
+    ConfigFileEntry,
+    PersistedServersState,
     PlayerAccessLists,
     ServerProfile,
     ServerRuntimeStatus,
@@ -16,11 +23,13 @@
   interface Props {
     server: ServerProfile;
     runtime: ServerRuntimeStatus;
+    onSaveServer: (profile: ServerProfile, setActive: boolean) => void;
+    onStateReplaced: (next: PersistedServersState) => void;
   }
 
-  let { server, runtime }: Props = $props();
+  let { server, runtime, onSaveServer, onStateReplaced }: Props = $props();
 
-  let adminTab = $state<"live" | "access" | "branding">("live");
+  let adminTab = $state<"live" | "access" | "branding" | "auto" | "configs">("live");
   let access = $state<PlayerAccessLists>({ whitelist: [], ops: [], banned: [] });
   let iconDataUrl = $state<string | null>(null);
 
@@ -32,6 +41,17 @@
   let newBanName = $state("");
   let newBanReason = $state("");
 
+  // Automation & Discord state
+  let webhookDraft = $state("");
+  let announceTextDraft = $state("");
+  let announceMinsDraft = $state(0);
+  let restartHoursDraft = $state(0);
+
+  // YAML Config Editor state
+  let configFiles = $state<ConfigFileEntry[]>([]);
+  let selectedConfig = $state("bukkit.yml");
+  let configContent = $state("");
+
   let busy = $state(false);
   let toast = $state("");
   let errorMsg = $state("");
@@ -42,8 +62,21 @@
 
   $effect(() => {
     void server.id;
+    webhookDraft = server.discordWebhookUrl ?? "";
+    announceTextDraft = server.scheduledAnnounceText ?? "";
+    announceMinsDraft = server.scheduledAnnounceMinutes ?? 0;
+    restartHoursDraft = server.scheduledRestartHours ?? 0;
     getAccessLists(server.id).then((res) => (access = res)).catch(() => {});
     fetchServerIcon(server.id).then((ic) => (iconDataUrl = ic)).catch(() => {});
+    listServerConfigs(server.id)
+      .then((list) => {
+        configFiles = list;
+        const firstExisting = list.find((c) => c.exists)?.path ?? list[0]?.path ?? "bukkit.yml";
+        selectedConfig = firstExisting;
+        return readServerConfig(server.id, firstExisting);
+      })
+      .then((txt) => (configContent = txt))
+      .catch(() => {});
   });
 
   function showToast(msg: string) {
@@ -155,6 +188,82 @@
       busy = false;
     }
   }
+
+  function handleSaveAutomation() {
+    onSaveServer(
+      {
+        ...server,
+        discordWebhookUrl: webhookDraft.trim() || null,
+        scheduledAnnounceText: announceTextDraft.trim() || null,
+        scheduledAnnounceMinutes: Number(announceMinsDraft) || 0,
+        scheduledRestartHours: Number(restartHoursDraft) || 0,
+      },
+      true,
+    );
+    showToast("Automatización y alertas de Discord guardadas.");
+  }
+
+  async function handleTestWebhook() {
+    if (!webhookDraft.trim()) {
+      errorMsg = "Introduce primero la URL del Webhook de Discord.";
+      return;
+    }
+    busy = true;
+    errorMsg = "";
+    try {
+      await testDiscordWebhook(webhookDraft.trim(), server.name);
+      showToast("Mensaje de prueba enviado a Discord correctamente.");
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleSelectConfig(path: string) {
+    selectedConfig = path;
+    try {
+      configContent = await readServerConfig(server.id, path);
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function handleSaveConfig() {
+    busy = true;
+    errorMsg = "";
+    try {
+      await saveServerConfig(server.id, selectedConfig, configContent);
+      configFiles = await listServerConfigs(server.id);
+      showToast(`${selectedConfig} guardado correctamente.`);
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleImportMrpack(files: FileList | null) {
+    const file = files?.[0];
+    if (!file) return;
+    busy = true;
+    errorMsg = "";
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const [nextState, summary] = await importMrpackServer(server.id, btoa(bin));
+      onStateReplaced(nextState);
+      showToast(summary);
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : String(e);
+    } finally {
+      busy = false;
+    }
+  }
 </script>
 
 <section class="admin-view">
@@ -162,7 +271,7 @@
     <div>
       <h1>Menú de Administración</h1>
       <p class="sub">
-        Controla tu servidor en vivo, gestiona Whitelist/OPs/Bans incluso apagado y optimiza a 20 TPS.
+        Controla tu servidor en vivo, gestiona Whitelist/OPs/Bans, alertas de Discord, tareas programadas y archivos YAML.
       </p>
     </div>
     <span class="badge" class:badge-emerald={isThisOnline} class:badge-muted={!isThisOnline}>
@@ -201,6 +310,22 @@
       onclick={() => (adminTab = "branding")}
     >
       Icono y Pack 20 TPS
+    </button>
+    <button
+      type="button"
+      class="tab-btn"
+      class:active={adminTab === "auto"}
+      onclick={() => (adminTab = "auto")}
+    >
+      Discord, Tareas y .mrpack
+    </button>
+    <button
+      type="button"
+      class="tab-btn"
+      class:active={adminTab === "configs"}
+      onclick={() => (adminTab = "configs")}
+    >
+      Editor YAML
     </button>
   </div>
 
@@ -416,7 +541,7 @@
           </div>
         </div>
       </div>
-    {:else}
+    {:else if adminTab === "branding"}
       <div class="grid-2">
         <div class="surface-card block">
           <h2>Icono del Servidor (server-icon.png)</h2>
@@ -455,6 +580,108 @@
             {busy ? "Optimizando servidor..." : "Aplicar Pack 20 TPS ahora"}
           </button>
         </div>
+      </div>
+    {:else if adminTab === "auto"}
+      <div class="grid-2">
+        <div class="surface-card block">
+          <h2>Alertas por Discord Webhook</h2>
+          <p class="sub">
+            Recibe un aviso automático en tu canal de Discord cuando el servidor se encienda, se apague o sufra un crash (con diagnóstico).
+          </p>
+          <input
+            type="url"
+            class="input-field mono"
+            placeholder="https://discord.com/api/webhooks/..."
+            bind:value={webhookDraft}
+          />
+          <div class="sub-row">
+            <button type="button" class="btn-primary" onclick={handleSaveAutomation}>
+              Guardar Webhook
+            </button>
+            <button type="button" class="btn-secondary" disabled={busy} onclick={handleTestWebhook}>
+              Enviar prueba
+            </button>
+          </div>
+
+          <h2 style="margin-top: 10px;">Importar Modpack (.mrpack)</h2>
+          <p class="sub">
+            Importa un modpack de Modrinth directamente al servidor (solo descarga mods compatibles con servidor y aplica overrides). Requiere el servidor apagado.
+          </p>
+          <label class="btn-secondary upload-btn">
+            {busy ? "Importando modpack..." : "Seleccionar archivo .mrpack"}
+            <input
+              type="file"
+              accept=".mrpack,application/zip"
+              hidden
+              disabled={busy || isThisOnline}
+              onchange={(e) => handleImportMrpack((e.currentTarget as HTMLInputElement).files)}
+            />
+          </label>
+        </div>
+
+        <div class="surface-card block">
+          <h2>Tareas Programadas</h2>
+          <p class="sub">
+            Programa anuncios periódicos en el chat del juego y reinicios automáticos con cuenta atrás de 60 segundos.
+          </p>
+          <div class="col">
+            <label class="field-lbl" for="sched-msg">Mensaje de anuncio automático (/say)</label>
+            <input
+              id="sched-msg"
+              type="text"
+              class="input-field"
+              placeholder="Ej: ¡Recuerda hacer backup y unirte al Discord!"
+              bind:value={announceTextDraft}
+            />
+            <label class="field-lbl" for="sched-mins">Intervalo de anuncios (minutos, 0 = desactivado)</label>
+            <input
+              id="sched-mins"
+              type="number"
+              min="0"
+              max="1440"
+              class="input-field mono"
+              bind:value={announceMinsDraft}
+            />
+            <label class="field-lbl" for="sched-restart">Reinicio automático cada N horas (0 = desactivado)</label>
+            <input
+              id="sched-restart"
+              type="number"
+              min="0"
+              max="168"
+              class="input-field mono"
+              bind:value={restartHoursDraft}
+            />
+            <button type="button" class="btn-primary" onclick={handleSaveAutomation}>
+              Guardar programación
+            </button>
+          </div>
+        </div>
+      </div>
+    {:else}
+      <div class="surface-card block yaml-panel">
+        <div class="yaml-head">
+          <div class="yaml-files">
+            {#each configFiles as cf (cf.path)}
+              <button
+                type="button"
+                class="chip mono"
+                class:chip-active={selectedConfig === cf.path}
+                onclick={() => handleSelectConfig(cf.path)}
+              >
+                {cf.path}{cf.exists ? "" : " (nuevo)"}
+              </button>
+            {/each}
+          </div>
+          <button type="button" class="btn-primary" disabled={busy} onclick={handleSaveConfig}>
+            Guardar {selectedConfig}
+          </button>
+        </div>
+        <textarea
+          class="yaml-editor mono"
+          spellcheck="false"
+          bind:value={configContent}
+          placeholder="# Archivo vacío o aún no generado por el servidor..."
+        ></textarea>
       </div>
     {/if}
   </div>
@@ -674,5 +901,53 @@
     color: #fca5a5;
     font-size: 0.82rem;
     font-weight: 600;
+  }
+
+  .field-lbl {
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .yaml-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    height: 100%;
+    min-height: 360px;
+  }
+
+  .yaml-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .yaml-files {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .chip-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-hover);
+  }
+
+  .yaml-editor {
+    width: 100%;
+    min-height: 320px;
+    flex: 1;
+    padding: 12px;
+    border-radius: 10px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 0.82rem;
+    line-height: 1.5;
+    resize: vertical;
   }
 </style>

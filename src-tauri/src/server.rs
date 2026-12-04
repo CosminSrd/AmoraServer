@@ -48,6 +48,10 @@ impl Default for PersistedServersState {
                     auto_backup_minutes: 0,
                     max_backups: 5,
                     installed_addons: vec![],
+                    discord_webhook_url: None,
+                    scheduled_restart_hours: 0,
+                    scheduled_announce_text: None,
+                    scheduled_announce_minutes: 0,
                 },
                 ServerProfile {
                     id: "fabric-opt".to_string(),
@@ -62,6 +66,10 @@ impl Default for PersistedServersState {
                     auto_backup_minutes: 0,
                     max_backups: 5,
                     installed_addons: vec![],
+                    discord_webhook_url: None,
+                    scheduled_restart_hours: 0,
+                    scheduled_announce_text: None,
+                    scheduled_announce_minutes: 0,
                 },
             ],
         }
@@ -94,7 +102,7 @@ impl ServerAppState {
             .unwrap_or_default();
 
         let http = reqwest::Client::builder()
-            .user_agent("CosminSrd/AmoraServer/0.2.0 (https://github.com/CosminSrd/AmoraServer)")
+            .user_agent("CosminSrd/AmoraServer/0.3.0 (https://github.com/CosminSrd/AmoraServer)")
             .https_only(true)
             .tcp_nodelay(true)
             .pool_max_idle_per_host(8)
@@ -406,13 +414,23 @@ pub async fn start_minecraft_server(
         }
 
         let captured_logs = Arc::new(Mutex::new(Vec::<String>::with_capacity(200)));
+        let webhook_url = profile
+            .discord_webhook_url
+            .clone()
+            .filter(|u| !u.trim().is_empty());
 
         if let Some(stdout) = child.stdout.take() {
             let app_o = app.clone();
             let rt_o = Arc::clone(&rt_arc);
             let buf_o = Arc::clone(&captured_logs);
+            let http_o = http.clone();
+            let wh_o = webhook_url.clone();
+            let srv_name_o = profile.name.clone();
+            let srv_ver_o = profile.mc_version.clone();
+            let srv_port_o = profile.port;
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
+                let mut online_notified = false;
                 while let Ok(Some(line)) = lines.next_line().await {
                     if let Ok(mut b) = buf_o.lock() {
                         if b.len() >= 250 {
@@ -421,6 +439,27 @@ pub async fn start_minecraft_server(
                         b.push(line.clone());
                     }
                     parse_server_event_line(&line, &rt_o, &app_o);
+                    if !online_notified && line.contains("Done (") && line.contains("For help, type") {
+                        online_notified = true;
+                        if let Some(ref url) = wh_o {
+                            let u = url.clone();
+                            let h = http_o.clone();
+                            let desc = format!(
+                                "**{}** (`Minecraft {}`) ya está encendido y listo en el puerto `{}`.",
+                                srv_name_o, srv_ver_o, srv_port_o
+                            );
+                            tokio::spawn(async move {
+                                let _ = crate::admin::send_discord_webhook(
+                                    &h,
+                                    &u,
+                                    "🟢 Servidor Online",
+                                    &desc,
+                                    0x22c55e,
+                                )
+                                .await;
+                            });
+                        }
+                    }
                     emit_log(&app_o, "INFO", "Server", line);
                 }
             });
@@ -507,11 +546,65 @@ pub async fn start_minecraft_server(
             None
         };
 
+        // Optional scheduled in-game announcement task
+        let announce_handle = if profile.scheduled_announce_minutes > 0 {
+            if let Some(text) = profile
+                .scheduled_announce_text
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+            {
+                let mins = profile.scheduled_announce_minutes.max(5) as u64;
+                let stdin_a = Arc::clone(&stdin_arc);
+                let app_a = app.clone();
+                Some(tokio::spawn(async move {
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(mins * 60)).await;
+                        let cmd = format!("say {}", text.trim());
+                        if send_console_command(&stdin_a, &cmd).await.is_ok() {
+                            emit_log(&app_a, "INFO", "Programador", format!("Anuncio enviado: {}", text.trim()));
+                        }
+                    }
+                }))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Optional scheduled restart task with 60s/10s countdown
+        let scheduled_restart_flag = Arc::new(AtomicBool::new(false));
+        let restart_handle = if profile.scheduled_restart_hours > 0 {
+            let secs = (profile.scheduled_restart_hours as u64) * 3600;
+            let wait_before_warn = secs.saturating_sub(60);
+            let stdin_r = Arc::clone(&stdin_arc);
+            let app_r = app.clone();
+            let flag_r = Arc::clone(&scheduled_restart_flag);
+            Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(wait_before_warn)).await;
+                let _ = send_console_command(&stdin_r, "say [AmoraServer] Reinicio programado en 60 segundos...").await;
+                emit_log(&app_r, "WARN", "Programador", "Reinicio programado en 60 segundos...");
+                tokio::time::sleep(Duration::from_secs(50)).await;
+                let _ = send_console_command(&stdin_r, "say [AmoraServer] Reiniciando en 10 segundos...").await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                flag_r.store(true, Ordering::SeqCst);
+                let _ = send_console_command(&stdin_r, "stop").await;
+            }))
+        } else {
+            None
+        };
+
         let exit_res = child.wait().await;
         if let Some(h) = monitor_handle {
             h.abort();
         }
         if let Some(h) = backup_handle {
+            h.abort();
+        }
+        if let Some(h) = announce_handle {
+            h.abort();
+        }
+        if let Some(h) = restart_handle {
             h.abort();
         }
 
@@ -521,11 +614,18 @@ pub async fn start_minecraft_server(
         }
 
         let intentional = stopping_flag.load(Ordering::SeqCst);
+        let planned_restart = scheduled_restart_flag.load(Ordering::SeqCst);
         let exit_code = exit_res
             .as_ref()
             .ok()
             .and_then(|s| s.code())
             .unwrap_or(-1);
+
+        if planned_restart && !intentional {
+            emit_log(&app, "INFO", "Programador", "Reiniciando servidor tras reinicio programado...");
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
 
         let crashed = !intentional && exit_code != 0;
         if crashed {
@@ -538,6 +638,14 @@ pub async fn start_minecraft_server(
                 "CrashAnalyzer",
                 format!("{} — {}", report.title, report.suggestion),
             );
+
+            if let Some(ref url) = webhook_url {
+                let desc = format!(
+                    "**{}** se detuvo con error (código `{}`).\n**Diagnóstico:** {}\n**Solución:** {}",
+                    profile.name, exit_code, report.title, report.suggestion
+                );
+                let _ = crate::admin::send_discord_webhook(&http, url, "🔴 Crash detectado", &desc, 0xef4444).await;
+            }
 
             if profile.auto_restart && crash_restarts < 3 {
                 crash_restarts += 1;
@@ -556,6 +664,10 @@ pub async fn start_minecraft_server(
                 }
             }
         } else {
+            if let Some(ref url) = webhook_url {
+                let desc = format!("**{}** se ha apagado correctamente.", profile.name);
+                let _ = crate::admin::send_discord_webhook(&http, url, "⚪ Servidor Apagado", &desc, 0x64748b).await;
+            }
             match exit_res {
                 Ok(status) => emit_log(
                     &app,

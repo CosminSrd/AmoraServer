@@ -350,6 +350,228 @@ pub async fn apply_tps_optimization_pack(
     Ok(OptimizeResult { installed, notes })
 }
 
+/// Validates and sends a rich Discord Webhook embed.
+pub fn validate_discord_webhook(url: &str) -> Result<String, String> {
+    let clean = url.trim();
+    if !(clean.starts_with("https://discord.com/api/webhooks/")
+        || clean.starts_with("https://discordapp.com/api/webhooks/")
+        || clean.starts_with("https://ptb.discord.com/api/webhooks/")
+        || clean.starts_with("https://canary.discord.com/api/webhooks/"))
+    {
+        return Err("La URL debe ser un Webhook oficial de Discord (https://discord.com/api/webhooks/...).".into());
+    }
+    Ok(clean.to_string())
+}
+
+pub async fn send_discord_webhook(
+    http: &reqwest::Client,
+    webhook_url: &str,
+    title: &str,
+    description: &str,
+    color: u32,
+) -> Result<(), String> {
+    let url = validate_discord_webhook(webhook_url)?;
+    let payload = json!({
+        "username": "AmoraServer",
+        "embeds": [{
+            "title": title,
+            "description": description,
+            "color": color,
+            "footer": { "text": "AmoraServer · CosminSrd" },
+            "timestamp": chrono::Utc::now().to_rfc3339()
+        }]
+    });
+    let resp = http
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Error enviando Webhook a Discord: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Discord rechazó el Webhook (HTTP {}).", resp.status()));
+    }
+    Ok(())
+}
+
+pub const ALLOWED_CONFIG_FILES: &[&str] = &[
+    "bukkit.yml",
+    "spigot.yml",
+    "purpur.yml",
+    "eula.txt",
+    "config/paper-world-defaults.yml",
+    "config/paper-global.yml",
+];
+
+fn validate_config_rel_path(rel_path: &str) -> Result<&'static str, String> {
+    ALLOWED_CONFIG_FILES
+        .iter()
+        .copied()
+        .find(|allowed| *allowed == rel_path)
+        .ok_or_else(|| "Archivo de configuración no permitido.".to_string())
+}
+
+pub fn list_config_files(server_dir: &Path) -> Vec<crate::models::ConfigFileEntry> {
+    ALLOWED_CONFIG_FILES
+        .iter()
+        .map(|rel| crate::models::ConfigFileEntry {
+            path: (*rel).to_string(),
+            exists: server_dir.join(rel).exists(),
+        })
+        .collect()
+}
+
+pub fn read_config_file(server_dir: &Path, rel_path: &str) -> Result<String, String> {
+    let safe = validate_config_rel_path(rel_path)?;
+    let target = server_dir.join(safe);
+    if !target.exists() {
+        return Ok(String::new());
+    }
+    fs::read_to_string(&target).map_err(|e| format!("Error leyendo {safe}: {e}"))
+}
+
+pub fn save_config_file(server_dir: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    let safe = validate_config_rel_path(rel_path)?;
+    let target = server_dir.join(safe);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&target, content).map_err(|e| format!("Error guardando {safe}: {e}"))
+}
+
+/// Imports a Modrinth `.mrpack` modpack into a server directory:
+/// downloads all server-compatible files (`env.server != "unsupported"`) and extracts
+/// `overrides/` + `server-overrides/`. Returns `(mc_version, engine, summary)`.
+pub async fn import_server_mrpack(
+    http: &reqwest::Client,
+    server_dir: &Path,
+    mrpack_base64: &str,
+) -> Result<(String, ServerEngine, String), String> {
+    let cleaned = mrpack_base64
+        .trim()
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(mrpack_base64.trim());
+    let zip_bytes = B64
+        .decode(cleaned)
+        .map_err(|_| "Archivo .mrpack inválido (base64 corrupto).".to_string())?;
+    if zip_bytes.len() > 150 * 1024 * 1024 {
+        return Err("El archivo .mrpack supera el límite de 150 MB.".into());
+    }
+
+    let cursor = io::Cursor::new(zip_bytes);
+    let mut archive =
+        zip::ZipArchive::new(cursor).map_err(|e| format!("Archivo .mrpack corrupto: {e}"))?;
+
+    let index_json: Value = {
+        let mut idx = archive
+            .by_name("modrinth.index.json")
+            .map_err(|_| "El archivo no contiene modrinth.index.json.".to_string())?;
+        let mut raw = String::new();
+        io::Read::read_to_string(&mut idx, &mut raw).map_err(|e| e.to_string())?;
+        serde_json::from_str(&raw).map_err(|e| format!("modrinth.index.json inválido: {e}"))?
+    };
+
+    let pack_name = index_json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Modpack")
+        .to_string();
+    let deps = index_json.get("dependencies");
+    let mc_version = deps
+        .and_then(|d| d.get("minecraft"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("1.21.4")
+        .to_string();
+    let engine = if deps.and_then(|d| d.get("fabric-loader")).is_some() {
+        ServerEngine::Fabric
+    } else if deps.and_then(|d| d.get("neoforge")).is_some() {
+        ServerEngine::NeoForge
+    } else if deps.and_then(|d| d.get("forge")).is_some() {
+        ServerEngine::Forge
+    } else {
+        ServerEngine::Paper
+    };
+
+    fs::create_dir_all(server_dir).map_err(|e| e.to_string())?;
+
+    // Extract overrides/ and server-overrides/
+    let mut overrides_count = 0usize;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let rel = if let Ok(r) = enclosed.strip_prefix("server-overrides") {
+            r.to_path_buf()
+        } else if let Ok(r) = enclosed.strip_prefix("overrides") {
+            r.to_path_buf()
+        } else {
+            continue;
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = server_dir.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
+            io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            overrides_count += 1;
+        }
+    }
+
+    // Download server-compatible mod/plugin files
+    let mut downloaded = 0usize;
+    if let Some(files) = index_json.get("files").and_then(|v| v.as_array()) {
+        for f in files {
+            let server_env = f
+                .get("env")
+                .and_then(|e| e.get("server"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("required");
+            if server_env == "unsupported" {
+                continue;
+            }
+            let Some(rel_str) = f.get("path").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            if rel_str.contains("..") || rel_str.starts_with('/') || rel_str.starts_with('\\') {
+                continue;
+            }
+            let Some(url) = f
+                .get("downloads")
+                .and_then(|d| d.as_array())
+                .and_then(|arr| arr.iter().filter_map(|u| u.as_str()).find(|u| u.starts_with("https://")))
+            else {
+                continue;
+            };
+
+            let target = server_dir.join(rel_str);
+            if let Some(parent) = target.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(resp) = http.get(url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if fs::write(&target, &bytes).is_ok() {
+                            downloaded += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let summary = format!(
+        "Modpack '{pack_name}' importado ({mc_version} · {engine:?}): {downloaded} archivos de servidor descargados y {overrides_count} overrides copiados."
+    );
+    Ok((mc_version, engine, summary))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +604,19 @@ mod tests {
 
         let lists3 = modify_access_list(&tmp, "whitelist", "remove", "SteveAdmin", None).unwrap();
         assert!(lists3.whitelist.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_discord_webhook_and_config_allowlist() {
+        assert!(validate_discord_webhook("https://discord.com/api/webhooks/123/abc").is_ok());
+        assert!(validate_discord_webhook("http://evil.com/hook").is_err());
+
+        let tmp = std::env::temp_dir().join("amora-server-cfg-test");
+        let _ = fs::remove_dir_all(&tmp);
+        save_config_file(&tmp, "bukkit.yml", "settings:\n  allow-end: true\n").unwrap();
+        assert!(read_config_file(&tmp, "bukkit.yml").unwrap().contains("allow-end: true"));
+        assert!(read_config_file(&tmp, "../secret.txt").is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

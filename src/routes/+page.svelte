@@ -170,7 +170,12 @@
           onDismissCrash={() => (crashReport = null)}
         />
       {:else if activeTab === "admin"}
-        <AdminView server={activeServer} {runtime} />
+        <AdminView
+          server={activeServer}
+          {runtime}
+          onSaveServer={handleSaveServer}
+          onStateReplaced={(next) => (stateData = next)}
+        />
       {:else if activeTab === "console"}
         <ConsoleView
           {logs}
